@@ -9,6 +9,8 @@
 ' Subfolders are listed first at each level, then files.
 ' Folder names are bold plain text. File names are clickable hyperlinks
 ' that open the file directly from Excel.
+' EXCLUDE_FILE_PATTERNS and EXCLUDE_FOLDER_PATTERNS allow comma-separated
+' patterns (VBA Like syntax: *, ?, #, [a-z]) to skip files or folders.
 ' Column B shows a green checkmark for files whose archive bit is clear
 ' (i.e., already backed up / processed). Blank if the archive bit is set.
 ' Column C shows the file's Comments property (from Properties > Details)
@@ -32,20 +34,30 @@
 
 Option Explicit
 
+'==============================================================================
+' CONFIGURABLE SETTINGS
+'==============================================================================
+' Comma-separated patterns matched against file/folder names using VBA Like.
+' Supports: * (any chars), ? (single char), # (single digit), [a-z] (range).
+' Leave blank to include everything.
+Private Const EXCLUDE_FILE_PATTERNS As String = ""
+Private Const EXCLUDE_FOLDER_PATTERNS As String = "$Recycle.Bin,System Volume Information"
+
+' Set to True to populate column C with file comments (from Properties >
+' Details). Uses Shell.Application which is noticeably slower on large trees.
+Private Const ENABLE_COMMENTS As Boolean = False
+'==============================================================================
+
 Private row_   As Long          ' current output row (module-level for recursion)
 Private ws_    As Worksheet     ' target worksheet
 Private shell_ As Object        ' Shell.Application for file comments
 Private commentCol_ As Long     ' column index for "Comments" in GetDetailsOf
+Private filePatterns_() As String   ' parsed EXCLUDE_FILE_PATTERNS
+Private folderPatterns_() As String ' parsed EXCLUDE_FOLDER_PATTERNS
+Private filePatternCount_ As Long
+Private folderPatternCount_ As Long
 
 Public Sub FolderTreeToExcel()
-    '==========================================================================
-    ' CONFIGURABLE SETTINGS
-    '==========================================================================
-    ' Set to True to populate column C with file comments (from Properties >
-    ' Details). Uses Shell.Application which is noticeably slower on large trees.
-    Const ENABLE_COMMENTS As Boolean = False
-    '==========================================================================
-
     Dim fso         As Object
     Dim rootFolder  As Object
     Dim rootPath    As String
@@ -58,6 +70,10 @@ Public Sub FolderTreeToExcel()
         rootPath = .SelectedItems(1)
     End With
     
+    ' Parse exclude patterns and initialize first-hit tracking
+    ParsePatterns EXCLUDE_FILE_PATTERNS, filePatterns_, filePatternCount_
+    ParsePatterns EXCLUDE_FOLDER_PATTERNS, folderPatterns_, folderPatternCount_
+
     Set fso = CreateObject("Scripting.FileSystemObject")
     Set rootFolder = fso.GetFolder(rootPath)
 
@@ -146,30 +162,83 @@ Private Sub WalkFolder(ByVal folder As Object, ByVal prefix As String)
     End If
     On Error GoTo 0
 
-    i = 0
-    
-    ' --- Sub-folders ---
+    ' Pre-scan to count visible items (included + first-hit exclusion notices)
+    ' so tree connectors (last item gets corner) draw correctly.
     Dim sf As Object
+    Dim f As Object
+    Dim pat As String
+    Dim folderPatsHere As Object  ' patterns matched in this folder (for one notice each)
+    Dim filePatsHere As Object
+    Set folderPatsHere = CreateObject("Scripting.Dictionary")
+    Set filePatsHere = CreateObject("Scripting.Dictionary")
+
+    ' Pre-scan: count included items + one notice per distinct exclude pattern
+    total = 0
     For Each sf In subFolders
+        pat = MatchingPattern(sf.Name, folderPatterns_, folderPatternCount_)
+        If Len(pat) = 0 Then
+            total = total + 1   ' included
+        ElseIf Not folderPatsHere.Exists(pat) Then
+            folderPatsHere.Add pat, True
+            total = total + 1   ' notice row
+        End If
+    Next sf
+    For Each f In files
+        pat = MatchingPattern(f.Name, filePatterns_, filePatternCount_)
+        If Len(pat) = 0 Then
+            total = total + 1   ' included
+        ElseIf Not filePatsHere.Exists(pat) Then
+            filePatsHere.Add pat, True
+            total = total + 1   ' notice row
+        End If
+    Next f
+
+    ' Reset for the main loop (reuse to track which notices we've emitted)
+    folderPatsHere.RemoveAll
+    filePatsHere.RemoveAll
+
+    i = 0
+
+    ' --- Sub-folders ---
+    For Each sf In subFolders
+        pat = MatchingPattern(sf.Name, folderPatterns_, folderPatternCount_)
+        If Len(pat) > 0 Then
+            ' Show one notice per pattern per folder
+            If Not folderPatsHere.Exists(pat) Then
+                folderPatsHere.Add pat, True
+                i = i + 1
+                If i = total Then
+                    connector = ChrW(&H2514) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)
+                Else
+                    connector = ChrW(&H251C) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)
+                End If
+                ws_.Cells(row_, 1).Value = prefix & connector & "(excluding folders: " & pat & ")"
+                ws_.Cells(row_, 1).Font.Italic = True
+                ws_.Cells(row_, 1).Font.Color = RGB(128, 128, 128)
+                row_ = row_ + 1
+            End If
+            GoTo NextFolder
+        End If
+
         i = i + 1
         If i = total Then
-            connector = ChrW(&H2514) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' "+---"
+            connector = ChrW(&H2514) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' corner
             newPrefix = prefix & "    "
         Else
-            connector = ChrW(&H251C) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' "+---"
-            newPrefix = prefix & ChrW(&H2502) & "   "                                 ' "¦   "
+            connector = ChrW(&H251C) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' tee
+            newPrefix = prefix & ChrW(&H2502) & "   "                                 ' pipe
         End If
-        
+
         ws_.Cells(row_, 1).Value = prefix & connector & sf.Name
         ws_.Cells(row_, 1).Font.Bold = True
         row_ = row_ + 1
-        
+
         ' Recurse into sub-folder
         WalkFolder sf, newPrefix
+NextFolder:
     Next sf
-    
+
     ' --- Files ---
-    Dim f As Object
     Dim displayText As String
     Dim shellFolder As Object
     Dim shellItem As Object
@@ -184,11 +253,30 @@ Private Sub WalkFolder(ByVal folder As Object, ByVal prefix As String)
     End If
 
     For Each f In files
+        pat = MatchingPattern(f.Name, filePatterns_, filePatternCount_)
+        If Len(pat) > 0 Then
+            ' Show one notice per pattern per folder
+            If Not filePatsHere.Exists(pat) Then
+                filePatsHere.Add pat, True
+                i = i + 1
+                If i = total Then
+                    connector = ChrW(&H2514) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)
+                Else
+                    connector = ChrW(&H251C) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)
+                End If
+                ws_.Cells(row_, 1).Value = prefix & connector & "(excluding files: " & pat & ")"
+                ws_.Cells(row_, 1).Font.Italic = True
+                ws_.Cells(row_, 1).Font.Color = RGB(128, 128, 128)
+                row_ = row_ + 1
+            End If
+            GoTo NextFile
+        End If
+
         i = i + 1
         If i = total Then
-            connector = ChrW(&H2514) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' "+---"
+            connector = ChrW(&H2514) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' corner
         Else
-            connector = ChrW(&H251C) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' "+---"
+            connector = ChrW(&H251C) & ChrW(&H2500) & ChrW(&H2500) & ChrW(&H2500)  ' tee
         End If
 
         displayText = prefix & connector & f.Name
@@ -226,7 +314,47 @@ Private Sub WalkFolder(ByVal folder As Object, ByVal prefix As String)
         End If
 
         row_ = row_ + 1
+NextFile:
     Next f
 
     Set shellFolder = Nothing
 End Sub
+
+' -----------------------------------------------------------------------------
+' Splits a comma-separated pattern string into an array and count.
+' -----------------------------------------------------------------------------
+Private Sub ParsePatterns(ByVal csv As String, ByRef arr() As String, ByRef cnt As Long)
+    Dim parts() As String
+    Dim j As Long
+
+    If Len(Trim(csv)) = 0 Then
+        cnt = 0
+        ReDim arr(0)
+        Exit Sub
+    End If
+
+    parts = Split(csv, ",")
+    cnt = 0
+    ReDim arr(UBound(parts))
+    For j = 0 To UBound(parts)
+        If Len(Trim(parts(j))) > 0 Then
+            arr(cnt) = Trim(parts(j))
+            cnt = cnt + 1
+        End If
+    Next j
+End Sub
+
+' -----------------------------------------------------------------------------
+' Returns the first matching pattern, or "" if no match.
+' -----------------------------------------------------------------------------
+Private Function MatchingPattern(ByVal name As String, ByRef arr() As String, ByVal cnt As Long) As String
+    Dim j As Long
+    MatchingPattern = ""
+    If cnt = 0 Then Exit Function
+    For j = 0 To cnt - 1
+        If name Like arr(j) Then
+            MatchingPattern = arr(j)
+            Exit Function
+        End If
+    Next j
+End Function
